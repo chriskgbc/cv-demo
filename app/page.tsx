@@ -9,6 +9,13 @@ type PaletteColor = [number, number, number];
 
 type VisionResponse = Record<string, unknown>;
 
+type FaceLandmarkPoint = {
+    id: string;
+    type: string;
+    x: number;
+    y: number;
+};
+
 const SHORTCUTS = [
     {
         label: "Portrait",
@@ -25,7 +32,7 @@ const SHORTCUTS = [
 ] as const;
 
 const VISION_ENDPOINT =
-    "https://vision.googleapis.com/v1/images:annotate?key=AIzaSyB1hFvJjdgEmusE_l8y9sYshPAn3-4IS8M";
+    "https://vision.googleapis.com/v1/images:annotate?key=AIzaSyBQWCGoUI5106XVckHLZhXdcSXbgs6KS8c";
 
 function colorToCss([red, green, blue]: PaletteColor) {
     return `rgb(${red}, ${green}, ${blue})`;
@@ -33,14 +40,17 @@ function colorToCss([red, green, blue]: PaletteColor) {
 
 export default function Home() {
     const imgRef = useRef<HTMLImageElement | null>(null);
+    const imageContainerRef = useRef<HTMLDivElement | null>(null);
     const requestIdRef = useRef(0);
 
     const [imageUrl, setImageUrl] = useState<string>(SHORTCUTS[0].url);
+    const [imageBase64, setImageBase64] = useState<string | null>(null);
     const [palette, setPalette] = useState<PaletteColor[]>([]);
     const [dominantColor, setDominantColor] = useState<PaletteColor | null>(null);
     const [paletteStatus, setPaletteStatus] = useState("Pick an image to extract colours.");
     const [textResult, setTextResult] = useState("Pick an image to run OCR.");
     const [visionResult, setVisionResult] = useState("Pick an image to analyze.");
+    const [faceLandmarks, setFaceLandmarks] = useState<FaceLandmarkPoint[]>([]);
 
     async function processLoadedImage(currentRequestId: number) {
         const image = imgRef.current;
@@ -54,12 +64,16 @@ export default function Home() {
         setVisionResult("Loading ...");
         setPalette([]);
         setDominantColor(null);
+        setFaceLandmarks([]);
 
         try {
             const [paletteData, ocrText, visionData] = await Promise.all([
                 extractPalette(image),
                 recognizeText(image),
-                analyzeVision(image.currentSrc || image.src),
+                analyzeVision({
+                    imageUri: image.currentSrc || image.src,
+                    base64Content: imageBase64,
+                }),
             ]);
 
             if (currentRequestId !== requestIdRef.current) {
@@ -73,6 +87,7 @@ export default function Home() {
             );
             setTextResult(ocrText.trim() || "No text detected.");
             setVisionResult(JSON.stringify(visionData, null, 2));
+            setFaceLandmarks(extractFaceLandmarks(visionData));
         } catch (error) {
             if (currentRequestId !== requestIdRef.current) {
                 return;
@@ -82,11 +97,54 @@ export default function Home() {
             setPaletteStatus(`Unable to extract colours: ${message}`);
             setTextResult(`Unable to run OCR: ${message}`);
             setVisionResult(`Unable to analyze image: ${message}`);
+            setFaceLandmarks([]);
         }
     }
 
     function handleShortcut(url: string) {
+        setImageBase64(null);
         setImageUrl(url);
+    }
+
+    function handleLocalImage(event: React.ChangeEvent<HTMLInputElement>) {
+        const file = event.target.files?.[0];
+
+        if (!file) {
+            return;
+        }
+
+        if (!file.type.startsWith("image/")) {
+            setPaletteStatus("Please choose an image file.");
+            setTextResult("OCR not started. Please choose an image file.");
+            setVisionResult("Vision analysis not started. Please choose an image file.");
+            return;
+        }
+
+        const reader = new FileReader();
+
+        reader.onload = () => {
+            const dataUrl = typeof reader.result === "string" ? reader.result : null;
+
+            if (!dataUrl) {
+                setPaletteStatus("Unable to read local image file.");
+                setTextResult("Unable to run OCR because file reading failed.");
+                setVisionResult("Unable to analyze image because file reading failed.");
+                return;
+            }
+
+            const base64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : null;
+
+            setImageBase64(base64);
+            setImageUrl(dataUrl);
+        };
+
+        reader.onerror = () => {
+            setPaletteStatus("Unable to read local image file.");
+            setTextResult("Unable to run OCR because file reading failed.");
+            setVisionResult("Unable to analyze image because file reading failed.");
+        };
+
+        reader.readAsDataURL(file);
     }
 
     function handleImageLoad() {
@@ -98,6 +156,7 @@ export default function Home() {
         requestIdRef.current += 1;
         setPalette([]);
         setDominantColor(null);
+        setFaceLandmarks([]);
         setPaletteStatus("Unable to load this image. The remote server may block cross-origin access.");
         setTextResult("Unable to run OCR because the image could not be loaded.");
         setVisionResult("Unable to analyze because the image could not be loaded.");
@@ -118,26 +177,51 @@ export default function Home() {
                         </div>
 
                         <div className="space-y-3">
-                            <h4 className="text-sm font-semibold uppercase tracking-[0.2em] text-black/55">
+                            <h4 className="text-sm font-semibold uppercase tracking-[0.2em] text-black/55 text-center">
                                 Image
                             </h4>
-                            <img
-                                id="image"
-                                ref={imgRef}
-                                src={imageUrl}
-                                className="block max-h-[500px] w-full rounded-2xl border border-black/10 bg-stone-100 object-contain shadow-sm"
-                                crossOrigin="anonymous"
-                                style={{ maxHeight: 500 }}
-                                alt="Selected source"
-                                onLoad={handleImageLoad}
-                                onError={handleImageError}
-                            />
+                            <div
+                                ref={imageContainerRef}
+                                className="relative overflow-hidden rounded-2xl border border-black/10 bg-stone-100 shadow-sm w-[33%] mx-auto"
+                            >
+                                <img
+                                    id="image"
+                                    ref={imgRef}
+                                    src={imageUrl}
+                                    className="block w-full"
+                                    crossOrigin="anonymous"
+                                    // style={{ maxHeight: 500 }}
+                                    alt="Selected source"
+                                    onLoad={handleImageLoad}
+                                    onError={handleImageError}
+                                />
+
+                                {faceLandmarks.map((landmark) => (
+                                    <div
+                                        key={landmark.id}
+                                        title={landmark.type}
+                                        className="pointer-events-none absolute h-2 w-2 -translate-x-1 -translate-y-1 rounded-full border border-white/80 bg-rose-500"
+                                        style={{
+                                            left: `${landmark.x}%`,
+                                            top: `${landmark.y}%`,
+                                        }}
+                                    />
+                                ))}
+                            </div>
 
                             <input
                                 id="url"
                                 className="w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-sm text-black shadow-sm outline-none transition focus:border-black/30 focus:ring-4 focus:ring-amber-200/60"
                                 value={imageUrl}
                                 onChange={(event) => setImageUrl(event.target.value)}
+                            />
+
+                            <input
+                                id="local-image"
+                                className="w-full rounded-xl border border-black/10 bg-white px-4 py-3 text-sm text-black shadow-sm outline-none file:mr-4 file:rounded-full file:border-0 file:bg-black file:px-4 file:py-2 file:text-sm file:font-medium file:text-white hover:file:bg-black/80"
+                                type="file"
+                                accept="image/*"
+                                onChange={handleLocalImage}
                             />
 
                             <div id="shortcut" className="flex flex-wrap gap-2">
@@ -219,6 +303,61 @@ export default function Home() {
     );
 }
 
+function extractFaceLandmarks(visionData: VisionResponse): FaceLandmarkPoint[] {
+
+
+    const responses = Array.isArray(visionData.responses)
+        ? (visionData.responses as Record<string, unknown>[])
+        : [];
+
+
+    if (!responses.length) {
+        return [];
+    }
+
+    const firstResponse = responses[0];
+
+
+
+    const annotations = Array.isArray(firstResponse?.faceAnnotations)
+        ? (firstResponse.faceAnnotations as Record<string, unknown>[])
+        : [];
+
+    console.log(annotations);
+
+    const points: FaceLandmarkPoint[] = [];
+
+    for (let faceIndex = 0; faceIndex < annotations.length; faceIndex += 1) {
+        const annotation = annotations[faceIndex];
+        const landmarks = Array.isArray(annotation.landmarks)
+            ? (annotation.landmarks as Record<string, unknown>[])
+            : [];
+
+        for (let landmarkIndex = 0; landmarkIndex < landmarks.length; landmarkIndex += 1) {
+            const landmark = landmarks[landmarkIndex];
+            const position = landmark.position as Record<string, unknown> | undefined;
+            const xRaw = position?.x;
+            const yRaw = position?.y;
+
+            if (typeof xRaw !== "number" || typeof yRaw !== "number") {
+                continue;
+            }
+
+            const x = Math.min(100, Math.max(0, xRaw * 100));
+            const y = Math.min(100, Math.max(0, yRaw * 100));
+
+            points.push({
+                id: `${faceIndex}-${landmarkIndex}`,
+                type: typeof landmark.type === "string" ? landmark.type : "UNKNOWN",
+                x,
+                y,
+            });
+        }
+    }
+
+    return points;
+}
+
 async function extractPalette(image: HTMLImageElement) {
     const { getColorSync, getPaletteSync } = await import("colorthief");
     const colors = getPaletteSync(image, { colorCount: 6 });
@@ -244,49 +383,59 @@ async function recognizeText(image: HTMLImageElement) {
     }
 }
 
-async function analyzeVision(imageUri: string): Promise<VisionResponse> {
-    // const response = await fetch(VISION_ENDPOINT, {
-    //     method: "POST",
-    //     headers: { "content-type": "application/json" },
-    //     body: JSON.stringify({
-    //         requests: [
-    //             {
-    //                 image: {
-    //                     source: {
-    //                         imageUri,
-    //                     },
-    //                 },
-    //                 features: [
-    //                     { maxResults: 50, type: "LANDMARK_DETECTION" },
-    //                     { maxResults: 50, type: "FACE_DETECTION" },
-    //                     {
-    //                         maxResults: 50,
-    //                         model: "builtin/latest",
-    //                         type: "OBJECT_LOCALIZATION",
-    //                     },
-    //                     {
-    //                         maxResults: 50,
-    //                         model: "builtin/latest",
-    //                         type: "LOGO_DETECTION",
-    //                     },
-    //                     { maxResults: 50, type: "LABEL_DETECTION" },
-    //                     {
-    //                         maxResults: 50,
-    //                         model: "builtin/latest",
-    //                         type: "DOCUMENT_TEXT_DETECTION",
-    //                     },
-    //                     { maxResults: 50, type: "SAFE_SEARCH_DETECTION" },
-    //                     { maxResults: 50, type: "IMAGE_PROPERTIES" },
-    //                     { maxResults: 50, type: "CROP_HINTS" },
-    //                 ],
-    //             },
-    //         ],
-    //     }),
-    // });
+async function analyzeVision({
+    imageUri,
+    base64Content,
+}: {
+    imageUri: string;
+    base64Content?: string | null;
+}): Promise<VisionResponse> {
+    const response = await fetch(VISION_ENDPOINT, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+            requests: [
+                {
+                    image: base64Content
+                        ? {
+                              content: base64Content,
+                          }
+                        : {
+                              source: {
+                                  imageUri,
+                              },
+                          },
+                    features: [
+                        { maxResults: 50, type: "LANDMARK_DETECTION" },
+                        { maxResults: 50, type: "FACE_DETECTION" },
+                        {
+                            maxResults: 50,
+                            model: "builtin/latest",
+                            type: "OBJECT_LOCALIZATION",
+                        },
+                        {
+                            maxResults: 50,
+                            model: "builtin/latest",
+                            type: "LOGO_DETECTION",
+                        },
+                        { maxResults: 50, type: "LABEL_DETECTION" },
+                        {
+                            maxResults: 50,
+                            model: "builtin/latest",
+                            type: "DOCUMENT_TEXT_DETECTION",
+                        },
+                        { maxResults: 50, type: "SAFE_SEARCH_DETECTION" },
+                        { maxResults: 50, type: "IMAGE_PROPERTIES" },
+                        { maxResults: 50, type: "CROP_HINTS" },
+                    ],
+                },
+            ],
+        }),
+    });
 
-    // if (!response.ok) {
-    //     throw new Error(`Vision request failed with status ${response.status}`);
-    // }
+    if (!response.ok) {
+        throw new Error(`Vision request failed with status ${response.status}`);
+    }
 
-    // return (await response.json()) as VisionResponse;
+    return (await response.json()) as VisionResponse;
 }
